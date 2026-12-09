@@ -34,6 +34,9 @@ own CLI.
 Pre-push hook ensures version.txt is valid and consistent with existing (local!)
 tags.
 
+## License
+
+GPLv3. Contact author for dual-licensing inquiries.
 
 ## This Repo layout
 
