@@ -1,12 +1,14 @@
 ## Git subprocess helpers for URL detection, cloning, and worktree management.
 
-import std/[base64, macros, os, osproc, streams, strutils]
+import std/[macros, os, osproc, streams, strutils]
 
 {.push warning[Deprecated]: off.}
 import std/md5
 {.pop.}
 
-const GitOpsSourcePath = currentSourcePath()
+const
+  GitOpsSourcePath = currentSourcePath()
+  Base62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 proc canonicalPathLocal(path: string): string =
   ## Resolves symlinks and normalizes path for reliable comparisons.
@@ -80,13 +82,22 @@ proc isValidSemverTag*(tag: string): bool =
   ## Returns true if `tag` is of the form `v{semver}` with strict SemVer 2.0.0.
   tag.len > 1 and tag[0] == 'v' and isValidSemver(tag[1 .. ^1])
 
-proc splitNamedPreNum(ident: string): tuple[prefix: string, hasNum: bool, num: BiggestInt] =
+proc compareUnsignedDigits(a, b: string): int =
+  let sa = a.strip(leading = true, trailing = false, chars = {'0'})
+  let sb = b.strip(leading = true, trailing = false, chars = {'0'})
+  if sa.len != sb.len:
+    return if sa.len < sb.len: -1 else: 1
+  if sa == sb:
+    return 0
+  return if sa < sb: -1 else: 1
+
+proc splitNamedPreNum(ident: string): tuple[prefix: string, hasNum: bool, digits: string] =
   for prefix in ["alpha", "beta", "rc"]:
     if ident.len > prefix.len and ident.startsWith(prefix):
       let suffix = ident[prefix.len .. ^1]
       if isAllDigits(suffix):
-        return (prefix, true, parseBiggestInt(suffix))
-  return ("", false, 0)
+        return (prefix, true, suffix)
+  return ("", false, "")
 
 proc comparePrerelease(a, b: string): int =
   let partsA = a.split('.')
@@ -100,22 +111,21 @@ proc comparePrerelease(a, b: string): int =
     let numA = isAllDigits(pa)
     let numB = isAllDigits(pb)
     if numA and numB:
-      let va = parseBiggestInt(pa)
-      let vb = parseBiggestInt(pb)
-      return if va < vb: -1 else: 1
+      return compareUnsignedDigits(pa, pb)
     if numA != numB:
       return if numA: -1 else: 1
     let namedA = splitNamedPreNum(pa)
     let namedB = splitNamedPreNum(pb)
     if namedA.hasNum and namedB.hasNum and namedA.prefix == namedB.prefix:
-      if namedA.num != namedB.num:
-        return if namedA.num < namedB.num: -1 else: 1
+      let numCmp = compareUnsignedDigits(namedA.digits, namedB.digits)
+      if numCmp != 0:
+        return numCmp
     return if pa < pb: -1 else: 1
   if partsA.len != partsB.len:
     return if partsA.len < partsB.len: -1 else: 1
   return 0
 
-proc splitSemverParts(v: string): tuple[core: array[3, BiggestInt], pre: string] =
+proc splitSemverParts(v: string): tuple[core: array[3, string], pre: string] =
   var rest = v
   let plusIdx = rest.find('+')
   if plusIdx >= 0:
@@ -126,15 +136,16 @@ proc splitSemverParts(v: string): tuple[core: array[3, BiggestInt], pre: string]
     rest = rest[0 ..< dashIdx]
   let parts = rest.split('.')
   for i in 0 ..< 3:
-    result.core[i] = parseBiggestInt(parts[i])
+    result.core[i] = parts[i]
 
 proc compareSemver*(a, b: string): int =
   ## Compares two valid SemVer 2.0.0 strings, returning -1, 0, or 1.
   let pa = splitSemverParts(a)
   let pb = splitSemverParts(b)
   for i in 0 ..< 3:
-    if pa.core[i] != pb.core[i]:
-      return if pa.core[i] < pb.core[i]: -1 else: 1
+    let c = compareUnsignedDigits(pa.core[i], pb.core[i])
+    if c != 0:
+      return c
   if pa.pre.len == 0 and pb.pre.len == 0:
     return 0
   if pa.pre.len == 0:
@@ -161,10 +172,24 @@ proc shouldUpdateVersionFile*(currentVersion, headTagVersion: string): bool =
     return true
   return compareSemver(headTagVersion, cur) > 0
 
-proc md5Base64Url*(data: string): string =
-  ## Returns unpadded Base64URL encoding of the MD5 digest of `data`.
+proc md5Base62*(data: string): string =
+  ## Returns fixed 22-character Base62 encoding of the 128-bit MD5 digest of `data`.
   let digest = toMD5(data)
-  result = encode(digest, safe = true).strip(leading = false, trailing = true, chars = {'='})
+  var bytes: array[16, uint32]
+  for i in 0 ..< 16:
+    bytes[i] = uint32(digest[i])
+  result = newString(22)
+  for pos in countdown(21, 0):
+    var rem: uint32 = 0
+    for i in 0 ..< 16:
+      let cur = (rem shl 8) or bytes[i]
+      bytes[i] = cur div 62'u32
+      rem = cur mod 62'u32
+    result[pos] = Base62Alphabet[int(rem)]
+
+proc stripBuildMetadata(v: string): string =
+  let plusIdx = v.find('+')
+  if plusIdx >= 0: v[0 ..< plusIdx] else: v
 
 proc formatGitVersion*(
   baseVersion, branch, shortHash: string,
@@ -175,8 +200,8 @@ proc formatGitVersion*(
   ## Formats the build version string and optional compiler warning from git state.
   let base = baseVersion.strip()
   if isDirty:
-    let unique = md5Base64Url(diffOutput)
-    result.version = base & "-dev-" & shortHash & "/" & unique
+    let unique = md5Base62(diffOutput)
+    result.version = stripBuildMetadata(base) & "+dev-" & shortHash & "." & unique
     result.warning = "Checkout has uncommitted changes; building dev version " & result.version
   else:
     var hasSemverTag = false
@@ -188,7 +213,7 @@ proc formatGitVersion*(
       result.version = base
       result.warning = ""
     else:
-      result.version = base & "-next-" & shortHash
+      result.version = stripBuildMetadata(base) & "+next-" & shortHash
       result.warning = ""
 
 macro resolveGitVersion*(versionFile: static[string] = "version.txt", repoDir: static[string] = ""): string =
