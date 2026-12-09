@@ -1,0 +1,36 @@
+#compdef vergo
+
+_vergo() {
+  local -a commands
+  commands=(
+    'up:Write current vergo string to repo root version.txt'
+    'update:Write current vergo string to repo root version.txt'
+    'verify:Exit 1 if version.txt does not match current vergo string'
+    'tag:Verify clean checkout and tag HEAD with semver'
+    'commit:Run vergo up and commit version.txt'
+    'ci:Run vergo up and commit version.txt'
+    'install:Install vergo git hooks in current repo'
+    'hooks:Install vergo git hooks in current repo'
+    'release:Validate semver, write version.txt, commit, tag, and verify'
+    'help:Print usage information'
+    '-h:Print usage information'
+    '--help:Print usage information'
+    '-v:Print vergo CLI version'
+    '--version:Print vergo CLI version'
+  )
+
+  if (( CURRENT == 2 )); then
+    _describe 'vergo command' commands
+    return
+  fi
+
+  case "${words[2]}" in
+    install|hooks)
+      _arguments \
+        '-f[Overwrite existing non-vergo pre-push hook]' \
+        '--force[Overwrite existing non-vergo pre-push hook]'
+      ;;
+  esac
+}
+
+_vergo "$@"

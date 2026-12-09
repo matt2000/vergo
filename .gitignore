@@ -1,0 +1,13 @@
+dist/
+/vergo
+nimcache/
+*.nimble-link
+tests/test_*
+!tests/*.nim
+.DS_Store
+*~
+*.swp
+*.swo
+.*.un~
+*.bak
+*.tmp

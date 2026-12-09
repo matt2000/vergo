@@ -7,17 +7,20 @@ import std/md5
 {.pop.}
 
 const
-  GitOpsSourcePath = currentSourcePath()
+  GitOpsSourcePath {.used.} = currentSourcePath()
   Base62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 proc canonicalPathLocal(path: string): string =
   ## Resolves symlinks and normalizes path for reliable comparisons.
   if path.len == 0:
     return ""
-  try:
-    result = expandFilename(path)
-  except OSError:
-    result = normalizedPath(absolutePath(path))
+  when nimvm:
+    result = normalizedPath(path)
+  else:
+    try:
+      result = expandFilename(path)
+    except OSError:
+      result = normalizedPath(absolutePath(path))
   if result.len > 1:
     result = result.strip(leading = false, trailing = true, chars = {'/', '\\'})
 
@@ -187,7 +190,7 @@ proc md5Base62*(data: string): string =
       rem = cur mod 62'u32
     result[pos] = Base62Alphabet[int(rem)]
 
-proc stripBuildMetadata(v: string): string =
+proc stripBuildMetadata*(v: string): string =
   let plusIdx = v.find('+')
   if plusIdx >= 0: v[0 ..< plusIdx] else: v
 
@@ -210,19 +213,59 @@ proc formatGitVersion*(
         hasSemverTag = true
         break
     if branch == "main" and hasSemverTag:
-      result.version = base
+      result.version = stripBuildMetadata(base)
       result.warning = ""
     else:
       result.version = stripBuildMetadata(base) & "+next-" & shortHash
       result.warning = ""
 
+proc canonicalPathMaybeMissing(path: string): string =
+  if path.len == 0:
+    return ""
+  when nimvm:
+    return canonicalPathLocal(path)
+  else:
+    if fileExists(path) or dirExists(path):
+      return canonicalPathLocal(path)
+    let p = parentDir(path)
+    let name = extractFilename(path)
+    if p.len > 0:
+      return canonicalPathLocal(p) / name
+    return canonicalPathLocal(path)
+
+proc relativePathInRepo*(repoRoot, filePath: string): string =
+  ## Returns `filePath` relative to `repoRoot` using POSIX `/` separators, or "" if outside.
+  if repoRoot.len == 0 or filePath.len == 0:
+    return ""
+  let rootCanon = canonicalPathLocal(repoRoot)
+  let fileCanon = canonicalPathMaybeMissing(filePath)
+  if rootCanon.len == 0 or fileCanon.len <= rootCanon.len:
+    return ""
+  if not fileCanon.startsWith(rootCanon):
+    return ""
+  let nextChar = fileCanon[rootCanon.len]
+  if nextChar notin {'/', '\\'}:
+    return ""
+  result = fileCanon[rootCanon.len + 1 .. ^1].replace('\\', '/')
+
 macro resolveGitVersion*(versionFile: static[string] = "version.txt", repoDir: static[string] = ""): string =
-  ## Resolves SkillmeVersion at compile time, updating `versionFile` if HEAD has a higher `v{semver}` tag.
+  ## Resolves version string at compile time, updating `versionFile` if HEAD has a higher `v{semver}` tag.
   let targetDir =
     if repoDir.len > 0:
       repoDir
     else:
-      parentDir(parentDir(GitOpsSourcePath))
+      let callFile = instantiationInfo(-1, fullPaths = true).filename
+      let callerDir =
+        if callFile.len > 0:
+          let absCall = if isAbsolute(callFile): callFile else: getProjectPath() / callFile
+          parentDir(absCall)
+        else:
+          getProjectPath()
+      let rootRes = gorgeEx("git -C " & quoteShell(callerDir) & " rev-parse --show-toplevel")
+      if rootRes.exitCode == 0 and rootRes.output.strip().len > 0:
+        rootRes.output.strip()
+      else:
+        callerDir
 
   let versionPath =
     if isAbsolute(versionFile):
@@ -266,12 +309,21 @@ macro resolveGitVersion*(versionFile: static[string] = "version.txt", repoDir: s
   let branchRes = gitCmd("rev-parse --abbrev-ref HEAD")
   let branch = if branchRes.exitCode == 0: branchRes.output.strip() else: ""
 
-  let statusRes = gitCmd("status --porcelain --untracked-files=no")
+  let relVer = relativePathInRepo(targetDir, versionPath)
+  let statusRes =
+    if relVer.len > 0:
+      gitCmd("status --porcelain --untracked-files=no -- . " & quoteShell(":(exclude)" & relVer))
+    else:
+      gitCmd("status --porcelain --untracked-files=no")
   let isDirty = (statusRes.exitCode == 0 and statusRes.output.strip().len > 0)
 
   var diffOutput = ""
   if isDirty:
-    let diffRes = gitCmd("diff --no-color HEAD")
+    let diffRes =
+      if relVer.len > 0:
+        gitCmd("diff --no-color HEAD -- . " & quoteShell(":(exclude)" & relVer))
+      else:
+        gitCmd("diff --no-color HEAD")
     # gorgeEx strips one trailing newline from stdout; restore it for exact `git diff HEAD` MD5.
     if diffRes.exitCode == 0 and diffRes.output.len > 0:
       diffOutput = diffRes.output & "\n"
@@ -396,3 +448,142 @@ proc getOriginUrl*(repoDir: string): string =
   if res.exitCode == 0:
     return res.output.strip()
   return ""
+
+proc gitRepoRoot*(dir = ""): tuple[ok: bool, root: string, err: string] =
+  ## Resolves the git repository top-level directory for `dir` (or cwd if empty).
+  if not gitAvailable():
+    return (false, "", "git executable not found on PATH")
+  var args: seq[string] = @[]
+  if dir.len > 0:
+    args.add(["-C", dir])
+  args.add(["rev-parse", "--show-toplevel"])
+  let res = runGit(args)
+  if res.exitCode != 0:
+    return (false, "", "Not a git repository: " & res.output.strip())
+  let root = res.output.strip()
+  if root.len == 0:
+    return (false, "", "Could not determine git repository root")
+  return (true, root, "")
+
+proc gitHeadShortHash*(repoDir: string): tuple[ok: bool, hash: string, err: string] =
+  ## Returns the abbreviated commit hash of HEAD.
+  let res = runGit(@["-C", repoDir, "rev-parse", "--short", "HEAD"])
+  let h = res.output.strip()
+  if res.exitCode != 0 or h.len == 0:
+    return (false, "", "Git HEAD is unavailable: " & res.output.strip())
+  return (true, h, "")
+
+proc gitHeadTags*(repoDir: string): seq[string] =
+  ## Returns all tags pointing at HEAD.
+  let res = runGit(@["-C", repoDir, "tag", "--points-at", "HEAD"])
+  if res.exitCode == 0:
+    for line in res.output.splitLines():
+      let cleaned = line.strip()
+      if cleaned.len > 0:
+        result.add(cleaned)
+
+proc gitMergedTags*(repoDir: string, commitRef = "HEAD"): seq[string] =
+  ## Returns all tags reachable from `commitRef`.
+  let res = runGit(@["-C", repoDir, "tag", "--merged", commitRef])
+  if res.exitCode == 0:
+    for line in res.output.splitLines():
+      let cleaned = line.strip()
+      if cleaned.len > 0:
+        result.add(cleaned)
+
+proc gitCurrentBranch*(repoDir: string): string =
+  ## Returns the current branch name (or "HEAD" if detached).
+  let res = runGit(@["-C", repoDir, "rev-parse", "--abbrev-ref", "HEAD"])
+  if res.exitCode == 0:
+    return res.output.strip()
+  return ""
+
+proc gitIsDirty*(repoDir: string, excludePaths: seq[string] = @[]): bool =
+  ## Returns true if any tracked files (excluding `excludePaths`) have uncommitted changes.
+  var args = @["-C", repoDir, "status", "--porcelain", "--untracked-files=no"]
+  var hasExclude = false
+  for p in excludePaths:
+    if p.len > 0:
+      if not hasExclude:
+        args.add(["--", "."])
+        hasExclude = true
+      args.add(":(exclude)" & p)
+  let res = runGit(args)
+  result = (res.exitCode == 0 and res.output.strip().len > 0)
+
+proc gitPathStatus*(repoDir, relPath: string): string =
+  ## Returns porcelain status output for `relPath`, or "" if clean/ignored.
+  let res = runGit(@["-C", repoDir, "status", "--porcelain", "--", relPath])
+  if res.exitCode == 0:
+    return res.output.strip()
+  return ""
+
+proc gitIsTracked*(repoDir, relPath: string): bool =
+  ## Returns true if `relPath` is tracked in the git index.
+  let res = runGit(@["-C", repoDir, "ls-files", "--error-unmatch", "--", relPath])
+  result = (res.exitCode == 0)
+
+proc gitDiffHead*(repoDir: string, excludePaths: seq[string] = @[]): string =
+  ## Returns raw `git diff --no-color HEAD` output, optionally excluding `excludePaths`.
+  var args = @["-C", repoDir, "diff", "--no-color", "HEAD"]
+  var hasExclude = false
+  for p in excludePaths:
+    if p.len > 0:
+      if not hasExclude:
+        args.add(["--", "."])
+        hasExclude = true
+      args.add(":(exclude)" & p)
+  let res = runGit(args)
+  if res.exitCode == 0:
+    return res.output
+  return ""
+
+proc gitHooksDir*(repoDir: string): tuple[ok: bool, path: string, err: string] =
+  ## Resolves the active git hooks directory (respecting `core.hooksPath` and worktrees).
+  let res = runGit(@["-C", repoDir, "rev-parse", "--git-path", "hooks"])
+  if res.exitCode != 0:
+    return (false, "", "Failed to resolve git hooks directory: " & res.output.strip())
+  let rawPath = res.output.strip()
+  if rawPath.len == 0:
+    return (false, "", "Git returned an empty hooks path")
+  if isAbsolute(rawPath):
+    return (true, rawPath, "")
+  return (true, normalizedPath(repoDir / rawPath), "")
+
+proc gitTagExists*(repoDir, tag: string): bool =
+  ## Returns true if tag `tag` exists in the repository.
+  let res = runGit(@["-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/tags/" & tag])
+  result = (res.exitCode == 0)
+
+proc gitCreateTag*(repoDir, tag: string): tuple[ok: bool, err: string] =
+  ## Creates a lightweight git tag `tag` at HEAD.
+  let res = runGit(@["-C", repoDir, "tag", "--", tag])
+  if res.exitCode != 0:
+    return (false, "git tag failed: " & res.output.strip())
+  return (true, "")
+
+proc gitStageAndCommitFile*(repoDir, relPath, message: string): tuple[ok: bool, output: string] =
+  ## Stages `relPath` and commits only `relPath` with `message`.
+  let addRes = runGit(@["-C", repoDir, "add", "--", relPath])
+  if addRes.exitCode != 0:
+    return (false, "git add failed: " & addRes.output.strip())
+  let commitRes = runGit(@["-C", repoDir, "commit", "-m", message, "--only", "--", relPath])
+  if commitRes.exitCode != 0:
+    return (false, "git commit failed: " & commitRes.output.strip())
+  return (true, commitRes.output.strip())
+
+proc readVersionFile*(path: string): tuple[ok: bool, version: string, err: string] =
+  ## Reads `path` and ensures it contains a single non-empty line.
+  if not fileExists(path):
+    return (false, "", "Version file not found: " & path)
+  let raw = readFile(path).replace("\r", "")
+  var nonEmpty: seq[string] = @[]
+  for line in raw.splitLines():
+    let trimmed = line.strip()
+    if trimmed.len > 0:
+      nonEmpty.add(trimmed)
+  if nonEmpty.len == 0:
+    return (false, "", "Version file is empty: " & path)
+  if nonEmpty.len > 1:
+    return (false, "", "Version file must contain a single non-empty line: " & path)
+  return (true, nonEmpty[0], "")

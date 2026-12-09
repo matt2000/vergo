@@ -5,7 +5,7 @@ VERsioning via (G)it (O)ps.
 
 If you don't know what Semantic Versioning is, see `http://semver.org/`.
 
-A "Vergo string" is: `{semver}[-{release-extension}][+{dev-extension}.{githash}[.{diffhash}]]`
+A "Vergo string" is: `{semver}[-{release-extension}][+{dev-extension}-{githash}[.{diffhash}]]`
 
 vergo attempts to adhere to a strict subset of Semantic Versioning 2.0.0.
 
@@ -25,13 +25,13 @@ own CLI.
 `> vergo tag`: Verify and if successful and checkout is clean, tag HEAD with semver.
 `> vergo (commit|ci)`: Equivalent to `vergo up && git commit -m 'version update' version.txt`
 `> vergo (install|hooks)`: Install the vergo git hooks in the current repo.
-`> vergo release <semver>`: Validate `<semver>`, write it to versiont.txt, then verify and tag.
+`> vergo release <semver>`: Validate `<semver>`, write it to version.txt, then verify and tag.
 `> vergo (help|-h|--help)`: Print usage info.
 
 
 ## Hooks
 
-Pre-push hook ensures verion.txt is valid and consistent with existing (local!)
+Pre-push hook ensures version.txt is valid and consistent with existing (local!)
 tags.
 
 

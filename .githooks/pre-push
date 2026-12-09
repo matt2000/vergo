@@ -1,4 +1,5 @@
 #!/usr/bin/env sh
+# Managed by vergo
 set -eu
 
 zero="0000000000000000000000000000000000000000"
