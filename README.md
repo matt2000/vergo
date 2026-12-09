@@ -20,12 +20,19 @@ own CLI.
 ## Usage
 
 `> vergo`: print current vergo string for current working directory repo.
+
 `> vergo up[date]`: Write current vergo string to repo root `version.txt`
+
 `> vergo verify`: Exit 1 with a message on stderr if repo version.txt does not match current vergo string.
+
 `> vergo tag`: Verify and if successful and checkout is clean, tag HEAD with semver.
+
 `> vergo (commit|ci)`: Equivalent to `vergo up && git commit -m 'version update' version.txt`
+
 `> vergo (install|hooks)`: Install the vergo git hooks in the current repo.
+
 `> vergo release <semver>`: Validate `<semver>`, write it to version.txt, then verify and tag.
+
 `> vergo (help|-h|--help)`: Print usage info.
 
 
